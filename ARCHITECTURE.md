@@ -46,7 +46,7 @@
 
 - **禁止提取**：寒暄、应答词、追问、纯问句、情绪表达；「用户+动词」的过程叙述；只对本次任务有效的临时指令。
 - **只认四类**：`preference`（偏好/习惯）、`fact`（长期事实）、`decision`（拍板决定）、`correction`（纠错结论）。
-- **输出格式**：`{"items":[{"content":"一句话记忆","type":"preference|fact|decision|correction"}]}`。
+- **输出格式**：`{"items":[{"content":"一句话记忆","type":"preference|fact|decision|correction","class":"rule|state","anchor":"主题短标签","stale_after_days":0}]}`。class/anchor 语义见第五节。
 
 ---
 
@@ -106,7 +106,74 @@
 
 ---
 
-## 五、开发、测试与目录结构
+## 五、记忆分层、过期与批量裁决（v4）
+
+自由文本单层记忆用久了会碎片化、互相矛盾——项目版本会变成多条快照并存。v4 起：
+
+### 5.1 两类条目 + 锚点
+
+| 字段 | 说明 |
+| --- | --- |
+| `memory_class` | `rule` = 长期稳定的规矩（偏好/约定/禁令/拍板结论），永不自动过期；`state` = 会变的当前状态（版本/路径/账号/开关/进度） |
+| `anchor` | 项目名/人名/主题的短标签，整理时按它聚组、召回时展示 |
+| `stale_after_days` | state 多少天后视为过期（默认 90）；rule 恒为 0 |
+| `stale_since` | 过期标记时间，一旦置上就不再自动恢复 |
+| `updated_at` | 最后更新时间；补分类不刷它，原地改正文会刷 |
+
+提炼 prompt 直接要求模型输出 `class / anchor / stale_after_days`；历史条目由
+`classifyAll()` 用确定性关键词规则补标（文件名、路径、版本号等「状态信号」→ state）。
+
+### 5.2 过期与召回
+
+- `sweep()` 每次跑时检查 state：超过 `stale_after_days` → 标记 `stale_since`、强制降 cold；
+  过期满 `state_archive_days`（默认 180）→ 归档。
+- 召回永远排除 `archive`；`stale` 默认也排除（`recall.include_stale=false`），
+  **过期的「当前值」比没有更糟**。显式 `alice_memory_recall` 带 `include_stale:true` 可翻旧账，注入时标「旧状态，可能已过期」。
+
+### 5.3 原地维护：同一条线索不断更新，不再追加快照
+
+- **写入口只有一个 `alice_memory_save`，靠 id 分流**：不带 id = 新增（用户说「记一下」）；
+  带 `id` + `text` = 原地更正已有那条，保留 id/时间/置顶/来源，只改正文和可选元信息；
+  正文变了才重算向量，并清掉 `stale_since`、刷新 `updated_at`。不再单独注册 `alice_memory_update`。
+- **被动维护授权（1.8.2）**：记忆只是线索。模型沿着 recall 给的线索去核对事实（读文件、查版本、问用户）
+  发现与刚查到的不符时，可直接调用 `alice_memory_save(id, text=当前正确完整正文)` 更正，无需先问用户、
+  不要另记一条；没有核实或只是猜测就不改。只顺手处理自然遇到的不符，**不专门巡检、不额外核对**。
+- **线索必须带 id**：`alice_memory_recall` 默认返回 items（含 id），渲染文本附「维护提示」；
+  自动注入的上下文每条也带 `(id:mem-xxx)`，并在块尾附授权说明。
+- `mergeMemories` 改为**把代表条目就地改成总结**，删掉其余源条目，不再另写一条新的置顶条目
+  （那会把置顶比例越整理越高、id 断链）。置顶状态原样保留。
+
+- 置顶只由用户明确要求：`alice_memory_save` 默认 `pinned=false`，`remember()` 只有显式传 `pinned:true` 才置顶；
+  置顶也可用 `tidy action=pin` 单独操作。置顶条目不衰减、不参与冷热竞争，所以不能默认钉住。
+
+### 5.4 批量裁决整理（`lib/adjudicate.mjs`）
+
+- 候选 = 向量成簇（≥ `tidy.threshold`）+ **同 anchor 聚组** + 超长条目（> `max_entry_chars`）
+  + 已过期状态。同 anchor 聚组解决「同一项目不同侧面余弦只有 0.4」判不出来的问题。
+- 模型输出 ops：`merge`（并成一条完整档案）/ `update`（改当前值）/ `split`（超长且多主题）/
+  `archive`（仅 state）。**一次只喂一个候选单元**：整库塞一个 prompt 时模型会写几千字分析、
+  截断后吐不出 JSON；拆成单组 2~4 秒就稳定返回。
+- 安全边界：manual / pinned 条目永不动；置信度 < `tidy.min_confidence` 不做；一轮最多 `max_ops` 个操作；
+  不允许模型直接 delete（删除只来自 split 删源）。
+- **事实值覆盖率门禁**：merge/split 落地前用 `valueCoverage()` 检查源文本里的路径、数字、
+  ASCII 术语有多少还出现在新文本里；< 90% 直接拒绝。模型会润色式丢事实——实测一条项目状态被拆成
+  3 条后丢掉了存档路径、指南文件名、遗留目录，之后补回并加了这道闸。
+- 定时：`tidy.auto_hours`（默认 12h，0 关）；`tidy.auto_apply` 默认 true。也可用
+  `alice_memory_tidy action=auto` 手动触发（默认只出提案，带 `apply=true` 才落地）。
+
+### 5.5 提炼网关与模型兼容
+
+- `capture.base_url / api_key / model` 走 OpenAI 兼容的 `/chat/completions`；
+  `capture.model = "inherit"`（默认）跟随主对话模型，也可单独指定。
+- `capture.timeout_ms` 默认 120s；`capture.extra_body` 是透传给网关的原样 JSON 字段，
+  可用来传模型私有参数（例如某些推理模型的 `chat_template_kwargs.enable_thinking = false`）。
+- 推理型模型默认会先烧几千 reasoning token，结构化输出任务建议关闭思考或调高 `max_tokens`。
+- **坑**：无 User-Agent 的 POST 可能被部分 CDN/WAF 挂到超时再断连（GET 正常）。`lib/http.mjs` 已默认带 UA。
+- **坑**：传输层只认 `init.timeoutMs`，`transport(url, init, timeoutMs)` 的第三个参数不生效——已在 doPost 里写入 init。
+
+---
+
+## 六、开发、测试与目录结构
 
 ```bash
 node --test test/     # 全量单测，不联网
@@ -132,6 +199,7 @@ lib/pool.mjs              待提炼池、空闲 debounce、flush 编排
 lib/extractor.mjs         主模型连接解析、提炼 prompt、JSON 解析
 lib/dedup.mjs             入库前向量判重与三态分流，fail-open
 lib/extraction-store.mjs  单事务写条目 + 游标 + 每日计数
+lib/adjudicate.mjs        批量裁决整理、锚点聚组、事实值覆盖率门禁、确定性分类
 ```
 
 ### 为什么 HTTP 不用 `globalThis.fetch`

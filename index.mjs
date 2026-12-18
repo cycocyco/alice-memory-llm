@@ -11,7 +11,7 @@
 //  - 检索走 FTS5 + 向量 RRF 融合，冷层由 worker 线程兜底
 //  - 空闲批量提炼：粗筛入池 → 独立 LLM 请求 → 单事务写条目 + 推进游标
 //  - 只存提炼条目不存原文；仅保留 sha256 完全一致去重；异步补向量、失败自动 backfill
-//  - 四个显式工具：记 / 回忆 / 忘 / 清冷记忆
+//  - 显式工具：记 / 原地改 / 回忆 / 忘 / 清冷记忆 / 整理（stats/scan/classify/auto）
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,8 +23,9 @@ import { VectorIndex } from './lib/vector-index.mjs';
 import { HttpEmbedder } from './lib/embedding.mjs';
 import { loadIndex, runBackfill } from './lib/capture.mjs';
 import { recallForPrompt } from './lib/recall.mjs';
-import { remember, forget, prunePreview, pruneApply, listEntries, forgetMany, mergeMemories, setPinnedMany } from './lib/ops.mjs';
+import { remember, forget, prunePreview, pruneApply, listEntries, forgetMany, mergeMemories, setPinnedMany, updateMemory } from './lib/ops.mjs';
 import { tidyScan, writeAnchor } from './lib/tidy.mjs';
+import { runAdjudication, summarizeOps, classifyAll } from './lib/adjudicate.mjs';
 import { createCapturePool } from './lib/pool.mjs';
 import { statOf, STAT_KEYS } from './lib/extraction-store.mjs';
 
@@ -105,6 +106,18 @@ export function apply(ctx, config) {
     }
   };
 
+  // 钉住注入开关：meta 里的运行时覆盖（tidy pin-inject 写入，改完下一轮就生效）优先，
+  // 没设过才回落到 config 的 recall.pinned_inject。关掉后钉住条目仍可被 recall 工具检索到。
+  const PINNED_INJECT_KEY = 'recall_pinned_inject';
+  const pinnedInjectEnabled = () => {
+    try {
+      const m = store.meta(PINNED_INJECT_KEY);
+      if (m === '0' || m === '1') return m === '1';
+    } catch {}
+    const d = cfg.recall?.pinned_inject;
+    return d === undefined ? true : d === true || d === 'true' || d === 1;
+  };
+
   let disposed = false;
   let sweeping = false;
 
@@ -133,6 +146,7 @@ export function apply(ctx, config) {
         }
       }
       if (out.changed) logger.info(`sweep: ${out.changed}/${out.scanned} rows moved tier`);
+      if (out.staleNow) logger.info(`sweep: ${out.staleNow} state entries marked stale`);
       // 墓碑只用于「删掉的东西别再被重新捕捉」这一层记忆，留 30 天足够；
       // 不回收就是只涨不降（实测 53 条活条目配了 598 个墓碑）
       const keepDays = Number(cfg.memory?.tombstone_keep_days ?? 30);
@@ -179,12 +193,51 @@ export function apply(ctx, config) {
   const backfillTimer = setInterval(backfillNow, Math.max(1, cfg.capture.embed_retry_minutes) * 60_000);
   backfillTimer.unref?.();
 
+  // 定期批量裁决整理：候选成形才调模型，库很干净时不烧额度。
+  let tidying = false;
+  const tidyNow = async () => {
+    if (disposed || tidying) return;
+    tidying = true;
+    try {
+      const hours = Number(cfg.tidy?.auto_hours ?? 12);
+      if (!(hours > 0)) return;
+      const out = await runAdjudication({
+        store, index, embedder, cfg, logger,
+        dryRun: cfg.tidy?.auto_apply !== true,
+        selection: null,
+        env: process.env,
+      });
+      if (!out.ok) {
+        logger.warn(`auto-tidy failed: ${out.error}`);
+        return;
+      }
+      store.setMeta('tidy_last_at', new Date().toISOString());
+      store.setMeta('tidy_last_ops', String(out.ops?.length ?? 0));
+      store.setMeta('tidy_last_applied', String(out.applied ?? 0));
+      if (out.applied) {
+        logger.info(`auto-tidy: ${out.applied} ops applied`);
+        sweepNow();
+      } else if (out.ops?.length) {
+        logger.info(`auto-tidy: ${out.ops.length} proposals (not applied)`);
+      }
+    } catch (err) {
+      logger.warn(`auto-tidy crashed: ${err?.message ?? err}`);
+    } finally {
+      tidying = false;
+    }
+  };
+  const tidyTimer = cfg.tidy?.auto_hours > 0
+    ? setInterval(() => { void tidyNow(); }, Number(cfg.tidy.auto_hours) * 3600_000)
+    : null;
+  tidyTimer?.unref?.();
+
   if (typeof ctx.on === 'function') {
     ctx.on('dispose', async () => {
       disposed = true;
       clearTimeout(loadTimer);
       clearInterval(sweepTimer);
       clearInterval(backfillTimer);
+      if (tidyTimer) clearInterval(tidyTimer);
       try { pool.dispose(); } catch {}
       try { store.close(); } catch {}
       try { await index.close(); } catch {}
@@ -227,7 +280,9 @@ export function apply(ctx, config) {
         // 每轮都「被看到」不等于被使用：注入路径不加温，否则热度会被自己刷到 cap
         reinforceGain: Number(cfg.recall?.inject_reinforce_gain ?? 0),
       });
-      const pinnedLines = mode === 'first' ? pinnedContext(new Set(res.items.map((i) => i.id))) : null;
+      const pinnedLines = mode === 'first' && pinnedInjectEnabled()
+        ? pinnedContext(new Set(res.items.map((i) => i.id)))
+        : null;
       if (!res.count && !pinnedLines) return decision;
       if (mode === 'first') {
         if (injectedOnce.size > 64) injectedOnce.delete(injectedOnce.values().next().value);
@@ -248,7 +303,8 @@ export function apply(ctx, config) {
         role: 'user',
         content: [{
           type: 'text',
-          text: `[alice-memory-llm: recall]\n${context}\n(reference only — fold in naturally if relevant)`,
+          text: `[alice-memory-llm: recall]\n${context}\n(reference only — fold in naturally if relevant)\n`
+            + '(维护：记忆只是线索。若你顺着其中某条去核对事实，发现它与刚查到的不符：调用 alice_memory_save，带上那条的 id 和更正后的完整正文，原地更新它，不要另记一条；没核实或只是猜测就不要改。)',
         }],
         source: SOURCE,
       };
@@ -305,16 +361,27 @@ export function apply(ctx, config) {
     };
   };
 
+  // 写入口只有一个：不带 id = 新增；带 id = 原地更正同一条线索（不新建版本）。
   ctx.tools.register({
     name: 'alice_memory_save',
     description:
-      '把用户明确要求记住的事写进长期记忆库。用户说「记一下」「记住」「存进记忆」时调用；普通对话不要自作主张调用。',
+      '写长期记忆。不带 id 是新增：用户说「记一下」「记住」「存进记忆」时调用，普通对话不要自作主张新增。' +
+      '带 id 是原地更正已有那条（保留同一个 id，不产生新版本）。' +
+      '【被动维护授权】当你沿着 recall 给出的某条记忆线索去核对事实，发现它与刚查到的实际情况不符，可直接调用本工具带 id 把正文改成当前正确的事实，无需另问，也不要另记一条。' +
+      '只在你本来就在做的事里自然发现不符时顺手改，不要专门去巡检；没有查到可核实的新事实、只是猜测时不要改；拿不准就保持原样。' +
+      '新增默认不置顶；只有用户明确说「置顶」「钉住」才传 pinned=true。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        text: { type: 'string', description: '要记住的内容，写成完整自足的陈述句；路径、命令、数字、结论都保留。' },
-        title: { type: 'string', description: '可选短标题。' },
+        id: { type: 'string', description: '可选。要原地更正的记忆 id（recall 结果自带）。带上它表示更新这条，不新建。' },
+        text: { type: 'string', description: '要写的完整正文；新增和更新都必填。更新时写「现在正确的完整内容」，不是只写差异，也不要写历史版本。' },
+        title: { type: 'string', description: '可选短标题（仅新增时生效）。' },
+        pinned: { type: 'boolean', description: '仅当用户明确要求置顶/钉住时才传 true，默认 false（仅新增时生效）。' },
+        memory_class: { type: 'string', enum: ['rule', 'state'], description: '可选，仅更新时传：rule=长期不变的规矩；state=会过期的当前状态。' },
+        anchor: { type: 'string', description: '可选，仅更新时传：项目名/主题短标签。' },
+        stale_after_days: { type: 'integer', description: '可选，仅更新时传：state 多少天后重新提醒复核。' },
+        memory_type: { type: 'string', enum: ['preference', 'fact', 'decision', 'correction'], description: '可选，记忆类型。' },
       },
       required: ['text'],
     },
@@ -325,6 +392,7 @@ export function apply(ctx, config) {
         properties: {
           ok: { type: 'boolean' },
           id: { type: 'string' },
+          updated: { type: 'boolean' },
           deduped: { type: 'boolean' },
           vector: { type: 'boolean' },
           summary: { type: 'string' },
@@ -334,6 +402,7 @@ export function apply(ctx, config) {
       },
       render(_args, v) {
         if (!v.ok) return textBlock(`写入失败：${v.error ?? '未知错误'}`);
+        if (v.updated) return textBlock(`已原地更新 ${v.id}：${v.summary ?? ''}（同一个 id，没有新建版本）`);
         if (v.deduped) return textBlock(`这条已经在库里了：${v.id ?? ''}`);
         return textBlock(`已记下：${v.summary ?? ''}（${v.id ?? ''}${v.vector ? '，含向量' : '，暂无向量'}）`);
       },
@@ -341,7 +410,27 @@ export function apply(ctx, config) {
     async execute(args) {
       const text = typeof args?.text === 'string' ? args.text.trim() : '';
       if (!text) throw new Error('text 不能为空');
-      return remember({ store, index, embedder, cfg, logger, text, title: args?.title });
+      const id = typeof args?.id === 'string' ? args.id.trim() : '';
+      if (id) {
+        const out = await updateMemory({
+          store, index, embedder, cfg, logger, id,
+          content: text,
+          memoryClass: args?.memory_class,
+          anchor: args?.anchor,
+          staleAfterDays: Number.isFinite(args?.stale_after_days) ? Number(args.stale_after_days) : undefined,
+          memoryType: args?.memory_type,
+        });
+        if (!out.ok) return { ok: false, error: out.error ?? '更新失败' };
+        const row = store.getMemory(id);
+        return {
+          ok: true,
+          id,
+          updated: true,
+          vector: out.vector === true,
+          summary: row ? String(row.content).slice(0, 60) : '',
+        };
+      }
+      return remember({ store, index, embedder, cfg, logger, text, title: args?.title, pinned: args?.pinned === true });
     },
   });
 
@@ -349,7 +438,8 @@ export function apply(ctx, config) {
     name: 'alice_memory_recall',
     description:
       '主动检索长期记忆。默认不走每轮自动注入（recall.enabled=false 时），记忆全靠这个工具按需取。' +
-      '当对话涉及用户的个人偏好、过往约定、历史项目背景、人名/专有名词，或用户提到「之前」「上次」「还记得吗」「回忆一下」「翻一下记忆」时，先调用本工具再作答；纯闲聊或当前上下文已自足时无需调用。',
+      '当对话涉及用户的个人偏好、过往约定、历史项目背景、人名/专有名词，或用户提到「之前」「上次」「还记得吗」「回忆一下」「翻一下记忆」时，先调用本工具再作答；纯闲聊或当前上下文已自足时无需调用。' +
+      '每条结果都带 id；记忆只是线索：如果你顺着这条线索去查文件/版本/实际情况，发现它与事实不符，直接用 alice_memory_save 带上这个 id 原地更正为最新事实，不要另记一条。没有核实就不要改。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -357,9 +447,10 @@ export function apply(ctx, config) {
         query: { type: 'string', description: '检索用的问题或关键词，写具体一点。' },
         limit: { type: 'integer', description: '最多返回几条，默认 5。' },
         include_cold: { type: 'boolean', description: '是否强制补扫冷层（默认只在热区命中不足时扫）。' },
+        include_stale: { type: 'boolean', description: '是否连已过期的旧状态一起返回（默认不返回）。' },
         with_ids: {
           type: 'boolean',
-          description: '附带每条命中的 id、分层、热度与得分，便于随后精确 forget 或 tidy。默认 false。',
+          description: '附带每条命中的 id、分层、热度与得分，便于随后原地更正或 forget。默认 true（传 false 才精简）。',
         },
       },
       required: ['query'],
@@ -380,6 +471,9 @@ export function apply(ctx, config) {
               properties: {
                 id: { type: 'string' },
                 tier: { type: 'string' },
+                memory_class: { type: 'string' },
+                anchor: { type: 'string' },
+                stale: { type: 'boolean' },
                 heat: { type: 'number' },
                 score: { type: 'number' },
                 via: { type: 'string' },
@@ -418,8 +512,9 @@ export function apply(ctx, config) {
             if (i.via) bits.push(`via=${i.via}`);
             return `· ${bits.join('  ')}`;
           });
-          body += `\n\n【命中明细，可直接用于 forget / tidy】\n${lines.join('\n')}`;
+          body += `\n\n【命中明细，可直接用于原地更正 / forget】\n${lines.join('\n')}`;
         }
+        body += '\n\n【维护提示】记忆只是线索。若你顺着某条去核对事实（读文件、查版本、问用户）发现与当前不符，调用 alice_memory_save 带上该条 id 和更正后的完整正文，原地更新这一条；不要另记一条，没核实就不要改。';
         const d = v.diag;
         if (d) {
           const bits = [`embed ${d.embed_ms ?? '?'}ms`, `总 ${d.total_ms ?? '?'}ms`];
@@ -442,8 +537,9 @@ export function apply(ctx, config) {
         store, index, embedder, cfg, logger,
         query, limit,
         forceCold: args?.include_cold === true,
+        includeStale: args?.include_stale === true,
       });
-      const withIds = args?.with_ids === true;
+      const withIds = args?.with_ids !== false;
       // 注意：工具返回值必须能无损序列化。undefined 属性和 NaN/Infinity 都会被宿主的
       // 序列化校验拒绝（报 "value is not lossless JSON"），所以字段要逐个断言后再放进去。
       const out = {
@@ -456,6 +552,9 @@ export function apply(ctx, config) {
         out.items = (res.items ?? []).map((i) => {
           const row = { id: String(i.id) };
           if (i.tier != null) row.tier = String(i.tier);
+          if (i.memoryClass != null) row.memory_class = String(i.memoryClass);
+          if (i.anchor != null) row.anchor = String(i.anchor);
+          row.stale = i.stale === true;
           if (Number.isFinite(Number(i.heat))) row.heat = Number(i.heat);
           if (Number.isFinite(Number(i.score))) row.score = Number(i.score);
           if (i.via != null) row.via = String(i.via);
@@ -597,15 +696,18 @@ export function apply(ctx, config) {
     description:
       '整理长期记忆库。用户说「整理记忆」「清理记忆库」「合并重复的记忆」时用。' +
       'action=stats 出库体检（分层分布、置顶比例、热度分位、向量状态）；' +
-      'action=scan 出候选（重复簇 / 空壳 / 久未用），action=delete 按 id 批删，action=merge 把多条并成一条新总结，' +
+      'action=scan 出候选（重复簇 / 空壳 / 久未用），action=auto 让模型对成组/超长/过期条目批量裁决（合并/就地更新/拆分/归档，默认只出提案），' +
+      'action=delete 按 id 批删，action=merge 把多条并成一条总结，' +
       'action=pin 批量置顶/解除置顶（配 pinned:false 解除）；' +
+      'action=pin-inject 查/切钉住记忆的自动注入开关（带 on=true/false 立即生效，不用重启，钉住条目本身不受影响）；' +
       'action=extract-preview 只拼出下一次提炼的完整 prompt、不调模型（改提示词前后核对用，不烧额度）。' +
       '默认只出 diff 不动手，确认后带 apply=true。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['stats', 'scan', 'list', 'delete', 'merge', 'pin', 'extract-preview'], description: '要做的事。' },
+        action: { type: 'string', enum: ['stats', 'scan', 'list', 'classify', 'auto', 'delete', 'merge', 'pin', 'pin-inject', 'extract-preview'], description: '要做的事。' },
+        on: { type: 'boolean', description: 'pin-inject 专用：true 开启 / false 关闭钉住记忆自动注入；不传则只查当前状态。' },
         apply: { type: 'boolean', description: '真正落地；不传则只预览。' },
         ids: { type: 'array', items: { type: 'string' }, description: 'delete / merge 的目标 id。' },
         content: { type: 'string', description: 'merge 时新写的总结正文。' },
@@ -668,7 +770,20 @@ export function apply(ctx, config) {
           + ` / warm ${Math.round(Number(cfg.memory?.warm_ratio ?? 0.3) * 100)}%`
           + `（按热度名次切，随库规模自适应）`,
         );
+        const classRows = store.db.prepare(
+          "SELECT coalesce(memory_class,'rule') AS c, count(*) AS n FROM memories GROUP BY c",
+        ).all();
+        const classes = { rule: 0, state: 0 };
+        for (const r of classRows) classes[r.c] = Number(r.n);
+        const staleCount = Number(
+          store.db.prepare('SELECT count(*) n FROM memories WHERE stale_since IS NOT NULL').get()?.n ?? 0,
+        );
+        const anchorCount = Number(
+          store.db.prepare('SELECT count(DISTINCT anchor) n FROM memories WHERE anchor IS NOT NULL').get()?.n ?? 0,
+        );
+        lines.push(`类型 rule ${classes.rule} / state ${classes.state} · 已过期 ${staleCount} · 锚点 ${anchorCount} 组`);
         lines.push(`置顶 ${pinned} 条（${pct(pinned)}%）`);
+        lines.push(`钉住注入 ${pinnedInjectEnabled() ? '开' : '关'}（tidy pin-inject 可切）`);
         if (total >= 20 && pct(pinned) > 20) lines.push('⚠ 置顶占比偏高，置顶不参与分层竞争，建议精简。');
         lines.push(`热度 p50 ${q(0.5)} · p90 ${q(0.1)} · 最低 ${q(1)}`);
         lines.push(`索引容量 ${cfg.memory?.index_capacity ?? '-'} · 时间跨度 ${span.a ?? '-'} → ${span.b ?? '-'}`);
@@ -681,6 +796,11 @@ export function apply(ctx, config) {
         lines.push(
           `判重 累计丢 ${statOf(store, STAT_KEYS.totalDropped)} · 软覆盖 ${statOf(store, STAT_KEYS.totalSuperseded)}`
           + ` · 积压丢弃 ${statOf(store, STAT_KEYS.backlogDropped)}`,
+        );
+        const tidyAt = String(store.meta('tidy_last_at') ?? '').replace('T', ' ').slice(0, 19);
+        lines.push(
+          `整理 最近 ${tidyAt || '未跑过'} · 提案 ${statOf(store, 'tidy_last_ops')}`
+          + ` · 落地 ${statOf(store, 'tidy_last_applied')}（每 ${cfg.tidy?.auto_hours ?? 0}h 自动）`,
         );
         const supersededRows = Number(
           store.db.prepare('SELECT count(*) n FROM memories WHERE superseded_by IS NOT NULL').get()?.n ?? 0,
@@ -697,6 +817,43 @@ export function apply(ctx, config) {
         return { ok: true, action, applied: false, summary: `${head}\n\n${pv.text}` };
       }
 
+      if (action === 'classify') {
+        const out = classifyAll({ store, cfg, logger, apply });
+        const body = out.updates
+          .slice(0, 30)
+          .map((u) => `· ${u.id} → ${u.memoryClass}${u.anchor ? ` #${u.anchor}` : ''}${u.staleAfterDays ? ` / ${u.staleAfterDays}天` : ''}`)
+          .join('\n');
+        return {
+          ok: true,
+          action,
+          applied: apply,
+          summary: `扫描 ${out.scanned} 条：rule ${out.counts.rule} / state ${out.counts.state}`
+            + `${apply ? `，已写入 ${out.applied} 条` : '（预览，带 apply=true 落库）'}`
+            + `${body ? `\n${body}` : ''}`,
+        };
+      }
+
+      if (action === 'auto') {
+        const out = await runAdjudication({
+          store, index, embedder, cfg, logger,
+          dryRun: !apply,
+          selection: null,
+          env: process.env,
+        });
+        if (!out.ok) return { ok: false, error: out.error };
+        if (out.empty) {
+          return { ok: true, action, applied: false, summary: '没有成组/超长/过期的候选，库很干净。' };
+        }
+        const head = apply
+          ? `已落地 ${out.applied} 个操作（共提案 ${out.ops.length} 个）`
+          : `提案 ${out.ops.length} 个（还没动，确认后带 apply=true）`;
+        const body = summarizeOps(out.ops);
+        const results = out.results?.length
+          ? `\n落地明细：\n${out.results.map((r) => `· ${r.op} ${r.id ?? r.ids?.join('+') ?? ''} ${r.ok ? 'ok' : (r.skipped ?? r.error ?? 'failed')}`).join('\n')}`
+          : '';
+        return { ok: true, action, applied: apply, summary: `${head}\n${body}${results}` };
+      }
+
       if (action === 'list') {
         const out = listEntries({
           store,
@@ -708,7 +865,15 @@ export function apply(ctx, config) {
           full: args?.full === true,
         });
         const body = out.items
-          .map((i) => `· ${i.id} [${i.date}]${i.pinned ? ' 📌' : ''} ${i.content}`)
+          .map((i) => {
+            const tags = [
+              i.pinned ? '📌' : '',
+              i.memoryClass === 'state' ? '状态' : '',
+              i.anchor ? `#${i.anchor}` : '',
+              i.stale ? '已过期' : '',
+            ].filter(Boolean).join(' ');
+            return `· ${i.id} [${i.date}]${tags ? ` ${tags}` : ''} ${i.content}`;
+          })
           .join('\n');
         return {
           ok: true,
@@ -830,6 +995,28 @@ export function apply(ctx, config) {
           applied: true,
           summary: `已${target ? '置顶' : '解除置顶'} ${out.changed.length} 条`
             + `${out.skipped.length ? `，${out.skipped.length} 条 id 不存在` : ''}。`,
+        };
+      }
+
+      if (action === 'pin-inject') {
+        if (typeof args?.on === 'boolean') {
+          const before = pinnedInjectEnabled();
+          store.setMeta(PINNED_INJECT_KEY, args.on ? '1' : '0');
+          return {
+            ok: true,
+            action,
+            applied: true,
+            summary: `钉住记忆自动注入已${args.on ? '开启' : '关闭'}${args.on === before ? '（原本就是这状态）' : ''}，下一轮对话生效。钉住条目本身还在库里，随时可再切回。`,
+          };
+        }
+        const metaVal = String(store.meta(PINNED_INJECT_KEY) ?? '');
+        const overridden = metaVal === '0' || metaVal === '1';
+        return {
+          ok: true,
+          action,
+          applied: false,
+          summary: `钉住记忆自动注入当前：${pinnedInjectEnabled() ? '开' : '关'}`
+            + `（来源：${overridden ? '运行时开关' : 'config 默认'}）。带 on=true/on=false 切换，立即生效不用重启。`,
         };
       }
 

@@ -43,6 +43,7 @@
     "limit": 3,
     "timeout_ms": 6000,
     "max_chars": 400,
+    "include_stale": false,
     "labels": {
       "user": "User",
       "assistant": "Assistant"
@@ -52,18 +53,31 @@
     "enabled": true,
     "idleMs": 600000,
     "model": "inherit",
+    "timeout_ms": 120000,
+    "extra_body": {},
     "maxDailyExtractions": 50,
     "embed_retry_minutes": 5,
     "max_turn_chars": { "user": 500, "assistant": 200 },
     "backlog_ttl_days": 7,
     "dedup": { "enabled": true, "near_dup": 0.9, "supersede_floor": 0.75, "similar_floor": 0.75, "similar_max": 5 }
   },
+  "tidy": {
+    "_note": "定期批量裁决：成组/超长/过期的条目由模型提议 merge/update/split/archive；merge/split 有事实值覆盖率门禁，manual 条目永不动。",
+    "auto_hours": 12,
+    "auto_apply": true,
+    "min_confidence": 0.8,
+    "threshold": 0.78,
+    "max_entry_chars": 400,
+    "max_ops": 20
+  },
   "memory": {
     "_note": "分层容量是硬约束：只有 hot + warm 常驻内存参与每轮扫描，cold 留在磁盘上按需唤醒。",
+    "state_stale_days": 90,
+    "state_archive_days": 180,
     "hot_max": 3000,
     "warm_max": 12000,
     "half_life_days": 45,
-    "half_life": { "task": 3, "turn": 45, "preference": 365, "manual": 0 },
+    "half_life": { "task": 3, "turn": 45, "preference": 365, "manual": 0, "state": 60 },
     "hot_in": 0.6,
     "hot_out": 0.4,
     "warm_in": 0.3,

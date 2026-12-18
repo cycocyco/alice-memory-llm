@@ -13,8 +13,9 @@ import { isWorthKeeping, loadIndex } from '../lib/capture.mjs';
 import { recallForPrompt } from '../lib/recall.mjs';
 import { queryTerms } from '../lib/text.mjs';
 import { assignTiers } from '../lib/heat.mjs';
-import { remember, forget, prunePreview, pruneApply, listEntries, forgetMany, mergeMemories } from '../lib/ops.mjs';
+import { remember, forget, prunePreview, pruneApply, listEntries, forgetMany, mergeMemories, updateMemory } from '../lib/ops.mjs';
 import { tidyScan, cosine, isShell, clusterBySimilarity, readAnchor, writeAnchor } from '../lib/tidy.mjs';
+import { buildCandidates, parseAdjudication, valueCoverage, classifyRow } from '../lib/adjudicate.mjs';
 import { localDate } from '../lib/text.mjs';
 import { importFromPath, purgeStoreDir } from '../lib/migrate.mjs';
 
@@ -193,7 +194,7 @@ test('capture 粗筛只拦形式噪声，内容价值交给 LLM 裁决', () => {
   assert.equal(isWorthKeeping({ text: '那这个怎么改呢', cfg }).keep, true, '5 字以上交给 LLM 裁决');
 });
 
-test('手动 remember 绕过粗筛，直接写入并 pinned', async () => {
+test('手动 remember 绕过粗筛；记下来默认不置顶，用户明确要求才置顶', async () => {
   const { dir, cleanup } = tmp();
   const cfg = makeCfg(dir);
   const store = openStore(dir, cfg);
@@ -203,7 +204,9 @@ test('手动 remember 绕过粗筛，直接写入并 pinned', async () => {
     const saved = await remember({ store, index, embedder, cfg, text: '嗯' });
     assert.equal(saved.ok, true);
     assert.equal(store.countAll(), 1);
-    assert.equal(store.getMemory(saved.id).pinned, 1);
+    assert.equal(store.getMemory(saved.id).pinned, 0);
+    const pinned = await remember({ store, index, embedder, cfg, text: '用户明确要求置顶这条：发布前必查重名', pinned: true });
+    assert.equal(store.getMemory(pinned.id).pinned, 1);
   } finally {
     index.close();
     store.close();
@@ -515,7 +518,7 @@ test('forgetMany removes a batch atomically and clears vectors', () => {
   }
 });
 
-test('merge writes one new note and drops every source', async () => {
+test('merge rewrites the representative in place and drops the other sources', async () => {
   const { dir, cleanup } = tmp();
   const cfg = makeCfg(dir);
   const store = openStore(dir, cfg);
@@ -544,14 +547,15 @@ test('merge writes one new note and drops every source', async () => {
       content: '本地代理指向 127.0.0.1:7890，备用 7897',
     });
     assert.equal(out.ok, true);
-    assert.equal(out.removed, 2);
-    assert.equal(store.countAll(), 2); // 1 条新 + 1 条无关的
-    assert.equal(store.countTombstones(), 2);
+    // 代表条目就地改写，只删掉其余源条目：不再另写一条新的置顶条目
+    assert.equal(out.removed, 1);
+    assert.equal(store.countAll(), 2); // 改写的代表 + 1 条无关的
+    assert.equal(store.countTombstones(), 1);
 
     const merged = store.getMemory(out.id);
     assert.match(merged.content, /7890/);
     assert.equal(merged.source, 'merge');
-    assert.equal(merged.pinned, 1);
+    assert.equal(merged.pinned, 0);
     assert.equal(merged.embedding_status, 'ok');
   } finally {
     index.close();
@@ -658,4 +662,158 @@ test('未配置 embedding 时不得把整库向量判成「别家模型」', () 
   } finally {
     cleanup();
   }
+});
+
+test('state 条目带过期天数，rule 永不自动过期', () => {
+  const { dir, cleanup } = tmp();
+  const cfg = makeCfg(dir);
+  const store = openStore(dir, cfg);
+  try {
+    const state = store.insertMemory({
+      content: '示例项目 当前版本 0.7.7', kind: 'turn', source: 'extracted',
+      memoryClass: 'state', anchor: '示例项目', staleAfterDays: 90,
+      memoryCfg: { ...cfg.memory, state_stale_days: 90 },
+    });
+    const rule = store.insertMemory({
+      content: '用户偏好大白话解释', kind: 'turn', source: 'extracted',
+      memoryClass: 'rule', anchor: '用户', staleAfterDays: 0,
+      memoryCfg: { ...cfg.memory, state_stale_days: 90 },
+    });
+    const s = store.getMemory(state.id);
+    const r = store.getMemory(rule.id);
+    assert.equal(s.memory_class, 'state');
+    assert.equal(s.stale_after_days, 90);
+    assert.equal(s.anchor, '示例项目');
+    assert.equal(r.memory_class, 'rule');
+    assert.equal(r.stale_after_days, 0);
+    // state 半衰期取配置的 state 值，而不是 turn 的 45 天
+    assert.equal(s.half_life_days, 60);
+  } finally {
+    store.close();
+    cleanup();
+  }
+});
+
+test('sweep 把超期的 state 标记过期并降冷；召回默认跳过它', async () => {
+  const { dir, cleanup } = tmp();
+  const cfg = makeCfg(dir);
+  const store = openStore(dir, cfg);
+  const index = new VectorIndex(cfg.embedding.dimensions, { preferWorker: false });
+  const embedder = new FakeEmbedder(cfg.embedding.dimensions);
+  try {
+    const old = new Date(Date.now() - 40 * 86_400_000).toISOString();
+    const { id } = store.insertMemory({
+      content: '示例项目 当前版本 0.7.2，缓存位于 D:\\Demo\\Data\\cache',
+      kind: 'turn', source: 'extracted', memoryClass: 'state', anchor: '示例项目',
+      staleAfterDays: 10, updatedAt: old, now: old,
+      memoryCfg: { ...cfg.memory, state_stale_days: 10, state_archive_days: 180 },
+    });
+    const out = store.sweep({ memoryCfg: { ...cfg.memory, state_stale_days: 10, state_archive_days: 180 } });
+    assert.equal(out.staleNow, 1);
+    const row = store.getMemory(id);
+    assert.ok(row.stale_since);
+    assert.equal(row.tier, 'cold');
+
+    // 有向量时召回也不该把它带出来（过期状态比没有更糟）
+    store.setVector(id, hashVector(row.content, cfg.embedding.dimensions));
+    index.set(id, hashVector(row.content, cfg.embedding.dimensions));
+    const res = await recallForPrompt({
+      store, index, embedder, cfg, query: '示例项目 版本缓存', limit: 5,
+    });
+    assert.equal(res.count, 0);
+  } finally {
+    index.close();
+    store.close();
+    cleanup();
+  }
+});
+
+test('updateMemory 原地改写保留 id，并刷新正文与向量', async () => {
+  const { dir, cleanup } = tmp();
+  const cfg = makeCfg(dir);
+  const store = openStore(dir, cfg);
+  const index = new VectorIndex(cfg.embedding.dimensions, { preferWorker: false });
+  const embedder = new FakeEmbedder(cfg.embedding.dimensions);
+  try {
+    const { id } = store.insertMemory({
+      content: '示例项目 当前版本 0.6.1', kind: 'turn', source: 'extracted',
+      memoryClass: 'state', anchor: '示例项目', staleAfterDays: 90,
+    });
+    const out = await updateMemory({
+      store, index, embedder, cfg,
+      id, content: '示例项目 当前版本 0.7.7',
+    });
+    assert.equal(out.ok, true);
+    assert.equal(out.id, id);
+    assert.equal(out.contentChanged, true);
+    const row = store.getMemory(id);
+    assert.equal(row.content, '示例项目 当前版本 0.7.7');
+    assert.equal(row.embedding_status, 'ok');
+    assert.ok(row.updated_at);
+    // 旧正文的 sha 不该再占用唯一索引：旧值可以正常作为一条新记录写回
+    const back = store.insertMemory({
+      content: '示例项目 当前版本 0.6.1', kind: 'turn', source: 'extracted',
+    });
+    assert.equal(back.inserted, true);
+    assert.equal(store.countAll(), 2);
+  } finally {
+    index.close();
+    store.close();
+    cleanup();
+  }
+});
+
+test('整理候选按 anchor 聚组，不依赖余弦恰好够高', () => {
+  const { dir, cleanup } = tmp();
+  const cfg = makeCfg(dir);
+  const store = openStore(dir, cfg);
+  try {
+    store.insertMemory({
+      content: '示例工具 安装于 D:\\Demo\\Tool-v0.6.2', kind: 'turn', source: 'extracted',
+      memoryClass: 'state', anchor: '示例工具', staleAfterDays: 90,
+    });
+    store.insertMemory({
+      content: '示例工具 的 GUI 语言是硬编码的，改不了中文', kind: 'turn', source: 'extracted',
+      memoryClass: 'rule', anchor: '示例工具', staleAfterDays: 0,
+    });
+    store.insertMemory({
+      content: '与 示例工具 无关的一条', kind: 'turn', source: 'extracted',
+    });
+    const cand = buildCandidates({ store, cfg: { ...cfg, tidy: { threshold: 0.99 } } });
+    const anchorGroup = cand.groups.find((g) => g.reason === 'anchor' && g.anchor === '示例工具');
+    assert.ok(anchorGroup);
+    assert.equal(anchorGroup.ids.length, 2);
+  } finally {
+    store.close();
+    cleanup();
+  }
+});
+
+test('裁决输出解析：容忍 ```json 包裹、前后拼接，过滤非法操作', () => {
+  const text = '```json\n{"ops":[{"op":"merge","ids":["a","b"],"content":"合并","class":"rule","anchor":"X","confidence":0.9},{"op":"delete","ids":["c"]}]}\n```';
+  const ops = parseAdjudication(text);
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].op, 'merge');
+  assert.equal(ops[0].memoryClass, 'rule');
+  assert.equal(ops[0].anchor, 'X');
+  const two = parseAdjudication('{"ops":[{"op":"merge","ids":["a","b"],"content":"合并","confidence":0.9}]}\n{"ops":[]}');
+  assert.equal(two.length, 1);
+});
+
+test('合并/拆分门禁：丢了路径或数字的提案覆盖率不足，不许落地', () => {
+  const src = '示例项目 存档在 D:\\Demo\\Data\\data\\7952987A\\saves，版本 0.7.7，指南基于 0.5.5。';
+  const lossy = '示例项目 当前版本 0.7.7，升级时原地覆盖即可。';
+  const faithful = '示例项目 当前版本 0.7.7；存档在 D:\\Demo\\Data\\data\\7952987A\\saves，指南基于 0.5.5。';
+  assert.ok(valueCoverage(src, lossy) < 0.9);
+  assert.ok(valueCoverage(src, faithful) >= 0.9);
+});
+
+test('历史条目启发式分类：规矩与状态分开，锚点取标题附近最早命中', () => {
+  const r1 = classifyRow({ content: '用户偏好：脚本一律 UTF-8，禁止自带压缩库' }, {});
+  assert.equal(r1.memoryClass, 'rule');
+  assert.equal(r1.staleAfterDays, 0);
+  const r2 = classifyRow({ content: '示例工具 安装于 D:\\Demo\\Tool-v0.6.2，缓存从旧版本拷来 v0.6.2' }, { memory: { state_stale_days: 90 } });
+  assert.equal(r2.memoryClass, 'state');
+  assert.equal(r2.anchor, '示例工具');
+  assert.equal(r2.staleAfterDays, 90);
 });
